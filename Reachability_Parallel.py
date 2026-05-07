@@ -7,11 +7,12 @@ import time
 from scipy.spatial import cKDTree
 import os
 import multiprocessing
+import tempfile
 #from UR5Kinematics import UR5Kinematics
 
 ROBOT_PROFILES = {
     "abb_irb120": {
-        "urdf_path": r"C:\Users\jonas\BARC_NDI\pointcloudcpp\abbIrb120.urdf", #Can adjust path as needed (probably should make it relative with permanant location)
+        "urdf_path": r"abbIrb120.urdf",
         "elbow_singularity": -1.34,  # -76.9 degrees
         "wrist_singularity": 0.0,
         "shoulder_front_hint": 0.0,  # Reaching Forward (normal)
@@ -23,7 +24,7 @@ ROBOT_PROFILES = {
     },
 
     "ur5": {
-        "urdf_path": r"C:\Users\jonas\BARC_NDI\pointcloudcpp\ur5.urdf",
+        "urdf_path": r"ur5.urdf",
         "elbow_singularity": 0.0,    # Straight line
         "wrist_singularity": 0.0,
         "shoulder_front_hint": 0,   # Reaching Forward
@@ -41,7 +42,7 @@ def worker_process(chunk_indices, chunk_points, chunk_normals, init_kwards, keys
     local_env = RobotReachability(**init_kwards)
     local_env.generate_all_seeds()
     results=[]
-    for i in range(len(chunk_points)):
+    for i in range(len(chunk_points)): #go point-by-point and look at all 8(or 2) configurations.
         pt = chunk_points[i]
         nm = chunk_normals[i]
         res=[]
@@ -111,7 +112,6 @@ class RobotReachability:
         if self.ee_index == -1:
             print("WARNING: Could not find 'link_6'. Defaulting to last index.")
             self.ee_index = self.num_joints - 1
-
         if sample_points:
             #Mesh Processing
             self.mesh=o3d.io.read_triangle_mesh(mesh_path)
@@ -121,13 +121,12 @@ class RobotReachability:
             self.mesh.remove_duplicated_triangles()
             self.mesh.remove_degenerate_triangles()
             self.mesh.compute_vertex_normals()
-
+            
             self.mesh = self.mesh.subdivide_midpoint(number_of_iterations=2)
-
+            print("Center:", self.mesh.get_center(), flush=True)
             self.mesh.scale(0.001, center=(0,0,0))
             center_offset = self.mesh.get_center()
             self.mesh.translate(-center_offset)
-
             #save file for each parallel processes to load
             self.shared_mesh_path = os.path.abspath("shared_temp_mesh.stl")
             o3d.io.write_triangle_mesh(self.shared_mesh_path, self.mesh)
@@ -167,7 +166,7 @@ class RobotReachability:
         )
     
     def generate_all_seeds(self):
-        #Not super generalized
+        #Forms seed dictionary to give as general poses for each configuration. Not super generalized
         self.seeds={}
         prof=self.profile
         shoulder_opts=["front", "back"]
@@ -372,7 +371,7 @@ class RobotReachability:
         return p.calculateInverseKinematics(
             self.robot_id, self.ee_index, target_pos, target_orient,
             lowerLimits=ll, upperLimits=ul, jointRanges=jr, restPoses=rp,
-            maxNumIterations=150, residualThreshold=1e-3
+            maxNumIterations=450, residualThreshold=1e-3
         )
 
     def run_parallel_analysis(self, wrist_only=False, num_processes=None):
@@ -936,8 +935,7 @@ class RobotReachability:
 if __name__ == "__main__":
     s=time.time()
     multiprocessing.freeze_support()
-    mesh_file = r"C:\Users\jonas\BARC_NDI\pointcloudcpp\plane_segments\Airfoil_Surface_example.stl"
-    
+    mesh_file = r"plane_segments\Airfoil_Surface_example.stl"
     # Placement: 0.5m forward, 0.2m up. Rotated upright.
     part_pos = [0.5, 0, 0.3] 
     part_euler = [0, 1.57, 3.14] 
@@ -945,7 +943,6 @@ if __name__ == "__main__":
     chosen_solver="numerical"
     rob="abb_irb120" # or "ur5"
     segmenter = RobotReachability(num_points, mesh_file, mesh_position=part_pos, mesh_orientation=part_euler, robot_name=rob, ik_mode=chosen_solver)
-    
     # Reachability Check
     wrist_only=False
     #segmenter.run_analysis(wrist_only)
@@ -962,9 +959,8 @@ if __name__ == "__main__":
     # --- Test A: The Simple Smooth ---
     #segmenter.resolve_overlapping_greedy_smooth(radius=0.05, smoothing_iterations=5)
     # --- Test B: The Energy Optimization ---
-    segmenter.resolve_overlapping_regions(radius=0.05, alpha=1.0, beta=2.5)
-
-    segmenter.map_cells_to_mesh(distance_threshold=0.05)
+    #segmenter.resolve_overlapping_regions(radius=0.05, alpha=1.0, beta=2.5)
+    #segmenter.map_cells_to_mesh(distance_threshold=0.05)
 
     print(f"Total execution time: {time.time()-s:.2f} seconds")
     # 3. View Results
