@@ -413,11 +413,6 @@ class RobotReachability:
 
         # Sort points spacially (Z dim first, then Y, then X) TODO: Use PCA to sort points to minimize "return carriage jumps"
         sort_idx = np.lexsort((valid_points[:,2], valid_points[:,1], valid_points[:,0]))
-        # sort_idx = np.lexsort((
-        #     valid_points[:, 2],                   # Z: Exact sort inside the bucket
-        #     np.round(valid_points[:, 1], 2),      # Y: 1cm buckets
-        #     np.round(valid_points[:, 0], 2)       # X: Primary 1cm buckets
-        # ))
         valid_indices = valid_indices[sort_idx]
         valid_points = valid_points[sort_idx]
         valid_normals = valid_normals[sort_idx]
