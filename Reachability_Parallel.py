@@ -41,18 +41,36 @@ def worker_process(chunk_indices, chunk_points, chunk_normals, init_kwards, keys
     init_kwards["sample_points"] = False
     local_env = RobotReachability(**init_kwards)
     local_env.generate_all_seeds()
-    results=[]
-    for i in range(len(chunk_points)): #go point-by-point and look at all 8(or 2) configurations.
-        pt = chunk_points[i]
-        nm = chunk_normals[i]
-        res=[]
-        res_man=[]
-        for key in keys:
-            success, msg, manip = local_env.check_reachability(pt,nm, key, wrist_only)
-            res.append(success)
-            res_man.append(manip)
-        results.append((chunk_indices[i], tuple(res), tuple(res_man)))
+    num_points=len(chunk_points)
+    # Pre-allocate lists to hold the results for each point
+    point_successes = [[] for _ in range(num_points)]
+    point_manips = [[] for _ in range(num_points)]
 
+    for key in keys: #loop through configurations
+        master_seed = local_env.seeds[key]
+        current_warm_seed = master_seed
+
+
+        for i in range(num_points): #go point-by-point for a single configuration.
+            pt = chunk_points[i]
+            nm = chunk_normals[i]
+            success, msg, manip, solved_joints = local_env.check_reachability(pt,nm, key, wrist_only, dynamic_seed=current_warm_seed)
+            if not success:
+                success, msg, manip, solved_joints = local_env.check_reachability(pt, nm, key, wrist_only, dynamic_seed=master_seed)
+            
+            point_successes[i].append(success)
+            point_manips[i].append(manip)
+            if success:
+                # Update the warm seed to slide to the next point
+                current_warm_seed = solved_joints
+            else:
+                # If it still failed, reset the warm seed entirely so we don't drag a dead seed along
+                current_warm_seed = master_seed
+    
+    # Repackage the data so it matches tuple format expected by run_parallel_analysis
+    results = []
+    for i in range(num_points):
+        results.append((chunk_indices[i], tuple(point_successes[i]), tuple(point_manips[i])))
     p.disconnect(local_env.client)
     return results
 
@@ -249,7 +267,7 @@ class RobotReachability:
                 return True, "Part Collision"
         return False, "No Collision"
     
-    def check_reachability(self, target_pos, target_normal, seed_name, wrist_only=False):
+    def check_reachability(self, target_pos, target_normal, seed_name, wrist_only=False, dynamic_seed=None):
         prof=self.profile
         #Set up joint cage
         ll, ul=[], [] #lower/upper limit
@@ -258,7 +276,8 @@ class RobotReachability:
         is_elbow_up= "elbow_up" in seed_name
         is_wrist_up= "wrist_up" in seed_name
         
-        seed_conf=self.seeds[seed_name]
+        #seed_conf=self.seeds[seed_name]
+        seed_conf = dynamic_seed if dynamic_seed is not None else self.seeds[seed_name]
         target_azimuth = np.arctan2(target_pos[1], target_pos[0]) #Calculate the angle in the XY plane for shoulder hinting
 
         if wrist_only:
@@ -279,7 +298,6 @@ class RobotReachability:
                 else:
                     lower = split + singularity_buffer
             if not wrist_only: #Only assign check elbow/sholder joint limits for full seeds
-
                 #Elbow Joint limits (Assumed J3, split varies - Our convention: wrist up means J5 < split)
                 if joint_id==2:
                     split = prof["elbow_singularity"]
@@ -287,7 +305,6 @@ class RobotReachability:
                         upper = -singularity_buffer + split
                     else:
                         lower = singularity_buffer + split
-
                 #Shoulder Joint rests (Assumed J1, rest depends on target azimuth)
                 if joint_id==0:
                     if is_front:
@@ -314,7 +331,7 @@ class RobotReachability:
         # Call router for IK solver
         joint_poses = self.solve_ik(target_pos, target_orient, seed_conf, ll, ul, jr, rp)
         if joint_poses is None:
-            return False, f"IK Failed / Unreachable in {seed_name}", 0.0   
+            return False, f"IK Failed / Unreachable in {seed_name}", 0.0, None
 
         #all_joint_positions=[]
         for i, joint_id in enumerate(self.movable_joints):
@@ -327,12 +344,12 @@ class RobotReachability:
         actual_pos = p.getLinkState(self.robot_id, self.ee_index)[4]
         dist = np.linalg.norm(np.array(actual_pos) - np.array(target_pos))
         if dist > 0.01: 
-            return False, f"Unreachable in {seed_name} ({dist:.3f}m)", 0.0
+            return False, f"Unreachable in {seed_name} ({dist:.3f}m)", 0.0, None
         is_collision, _ = self.check_collision()
         if is_collision:
-            return False, "Collision", 0.0
+            return False, "Collision", 0.0, None
         manipulability = self.check_manipulability(joint_poses)
-        return True, "Success", manipulability
+        return True, "Success", manipulability, joint_poses
 
     def solve_ik(self, target_pos, target_orient, seed_conf, ll, ul, jr, rp):
         # #Route IK requests to analytical solver or PyBullet's DLS
@@ -389,10 +406,21 @@ class RobotReachability:
         valid_normals=self.normals[valid_indices]
         
         #Shuffle data
-        suffle_idx=np.random.permutation(len(valid_indices))
-        valid_indices=valid_indices[suffle_idx]
-        valid_points=valid_points[suffle_idx]
-        valid_normals=valid_normals[suffle_idx]
+        #suffle_idx=np.random.permutation(len(valid_indices))
+        #valid_indices=valid_indices[suffle_idx]
+        #valid_points=valid_points[suffle_idx]
+        #valid_normals=valid_normals[suffle_idx]
+
+        # Sort points spacially (Z dim first, then Y, then X) TODO: Use PCA to sort points to minimize "return carriage jumps"
+        sort_idx = np.lexsort((valid_points[:,2], valid_points[:,1], valid_points[:,0]))
+        # sort_idx = np.lexsort((
+        #     valid_points[:, 2],                   # Z: Exact sort inside the bucket
+        #     np.round(valid_points[:, 1], 2),      # Y: 1cm buckets
+        #     np.round(valid_points[:, 0], 2)       # X: Primary 1cm buckets
+        # ))
+        valid_indices = valid_indices[sort_idx]
+        valid_points = valid_points[sort_idx]
+        valid_normals = valid_normals[sort_idx]
 
         #Chunk Data
         chunks_idx = np.array_split(valid_indices, num_processes)
@@ -959,8 +987,8 @@ if __name__ == "__main__":
     # --- Test A: The Simple Smooth ---
     #segmenter.resolve_overlapping_greedy_smooth(radius=0.05, smoothing_iterations=5)
     # --- Test B: The Energy Optimization ---
-    #segmenter.resolve_overlapping_regions(radius=0.05, alpha=1.0, beta=2.5)
-    #segmenter.map_cells_to_mesh(distance_threshold=0.05)
+    segmenter.resolve_overlapping_regions(radius=0.05, alpha=1.0, beta=2.5)
+    segmenter.map_cells_to_mesh(distance_threshold=0.05)
 
     print(f"Total execution time: {time.time()-s:.2f} seconds")
     # 3. View Results
