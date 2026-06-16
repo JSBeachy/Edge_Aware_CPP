@@ -1,2 +1,11 @@
 frames
 .cpp_venv
+.claude
+
+# Python
+__pycache__/
+*.pyc
+
+# Generated run artifacts
+shared_temp_mesh.stl
+shared_temp_mesh_coacd/

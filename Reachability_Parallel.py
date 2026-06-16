@@ -97,6 +97,16 @@ def _rpy_to_quat_wxyz(rpy):
     ])
 
 
+def _quat_wxyz_to_R(q):
+    """MuJoCo quaternion (w, x, y, z) -> 3x3 rotation matrix."""
+    w, x, y, z = q
+    return np.array([
+        [1-2*(y*y+z*z),   2*(x*y-z*w),   2*(x*z+y*w)],
+        [  2*(x*y+z*w), 1-2*(x*x+z*z),   2*(y*z-x*w)],
+        [  2*(x*z-y*w),   2*(y*z+x*w), 1-2*(x*x+y*y)],
+    ])
+
+
 def _decompose_mesh_coacd(stl_path, output_dir, threshold=0.05):
     """Decompose a (possibly non-convex) STL into convex parts via coacd.
     Returns list of output STL paths.  Re-uses existing files when output_dir
@@ -334,40 +344,37 @@ class RobotReachability:
         self.cell_ids        = []
 
         # ── Mesh processing ───────────────────────────────────────────────────
+        # The mesh is prepped and sampled ONCE in a canonical frame (centred at
+        # the origin, scaled mm->m).  The world pose (position + orientation) is
+        # applied separately in set_mesh_pose(), so repositioning the part is
+        # cheap (a single rotate+translate of cached geometry) and never needs
+        # re-sampling or re-running coacd.
         if sample_points:
             print(f"Loaded profile for {robot_name}")
-            self.mesh = o3d.io.read_triangle_mesh(mesh_path)
-            if not self.mesh.has_triangles():
+            mesh = o3d.io.read_triangle_mesh(mesh_path)
+            if not mesh.has_triangles():
                 raise ValueError("Failed to load mesh.")
-            self.mesh.remove_duplicated_vertices()
-            self.mesh.remove_duplicated_triangles()
-            self.mesh.remove_degenerate_triangles()
-            self.mesh.compute_vertex_normals()
-            self.mesh = self.mesh.subdivide_midpoint(number_of_iterations=2)
-            print("Center:", self.mesh.get_center(), flush=True)
-            self.mesh.scale(0.001, center=(0, 0, 0))
-            center_offset = self.mesh.get_center()
-            self.mesh.translate(-center_offset)
+            mesh.remove_duplicated_vertices()
+            mesh.remove_duplicated_triangles()
+            mesh.remove_degenerate_triangles()
+            mesh.compute_vertex_normals()
+            mesh = mesh.subdivide_midpoint(number_of_iterations=2)
+            print("Center:", mesh.get_center(), flush=True)
+            mesh.scale(0.001, center=(0, 0, 0))
+            mesh.translate(-mesh.get_center())          # canonical: centred at origin
             self.shared_mesh_path = os.path.abspath("shared_temp_mesh.stl")
-            o3d.io.write_triangle_mesh(self.shared_mesh_path, self.mesh)
+            o3d.io.write_triangle_mesh(self.shared_mesh_path, mesh)
 
-            # Apply mesh pose
-            mesh_quat = _rpy_to_quat_wxyz(mesh_orientation)    # (w,x,y,z)
-            # Build rotation matrix from quaternion (w,x,y,z)
-            w, x, y, z = mesh_quat
-            R = np.array([
-                [1-2*(y*y+z*z),   2*(x*y-z*w),   2*(x*z+y*w)],
-                [  2*(x*y+z*w), 1-2*(x*x+z*z),   2*(y*z-x*w)],
-                [  2*(x*z-y*w),   2*(y*z+x*w), 1-2*(x*x+y*y)],
-            ])
-            self.mesh.rotate(R, center=(0, 0, 0))
-            self.mesh.translate(mesh_position)
-
-            pcd = self.mesh.sample_points_poisson_disk(number_of_points=num_points)
-            self.points  = np.asarray(pcd.points)
-            self.normals = np.asarray(pcd.normals)
-            print(f"Loaded mesh with {len(self.points)} subsampled points")
+            # Sample once in the canonical frame
+            pcd = mesh.sample_points_poisson_disk(number_of_points=num_points)
+            self._canonical_mesh    = mesh
+            self._canonical_points  = np.asarray(pcd.points)
+            self._canonical_normals = np.asarray(pcd.normals)
+            print(f"Loaded mesh with {len(self._canonical_points)} subsampled points")
         else:
+            self._canonical_mesh    = None
+            self._canonical_points  = None
+            self._canonical_normals = None
             self.mesh    = None
             self.points  = []
             self.normals = []
@@ -398,20 +405,15 @@ class RobotReachability:
         self.max_reach = self._calculate_max_reach()
 
         if sample_points:
-            self.reachable_mask = self._filter_unreachable_by_distance(self.max_reach)
-
-            # ── coacd decomposition of the part mesh ─────────────────────────
+            # coacd runs on the pose-independent canonical mesh (cache-reused)
             cache_dir = self.shared_mesh_path.replace(".stl", "_coacd")
             print("Running coacd convex decomposition of part mesh...")
             self.convex_paths = _decompose_mesh_coacd(
                 self.shared_mesh_path, cache_dir, threshold=coacd_threshold)
 
-            # ── Combined model for collision ──────────────────────────────────
-            print("Building combined MuJoCo model (robot + part)...")
-            self.full_model       = _build_combined_model(
-                self.urdf_path, base_position, self.convex_paths,
-                mesh_position, mesh_orientation)
-            self.part_geom_start  = self.mj_model.ngeom   # part geoms start here
+            # Apply the initial pose -> world-frame mesh/points/normals,
+            # reachability mask, and robot+part collision model.
+            self.set_mesh_pose(mesh_position, mesh_orientation)
         else:
             self.reachable_mask   = None
             self.convex_paths     = []
@@ -426,6 +428,48 @@ class RobotReachability:
             self.mjx_model, self.mj_model, self.ee_body_id)
         self.jit_manip      = _build_jax_manip(
             self.mjx_model, self.mj_model, self.ee_body_id)
+
+    # ── Mesh pose ──────────────────────────────────────────────────────────────
+
+    def set_mesh_pose(self, mesh_position, mesh_orientation):
+        """Reposition the (already-prepped) canonical mesh to a new world pose.
+
+        Cheap: transforms the cached canonical mesh / points / normals by a single
+        rotation + translation.  No re-sampling and no re-running coacd.  Rebuilds
+        the robot+part collision model and the distance-based reachability mask,
+        and clears any prior analysis results (they become stale on a pose change).
+        """
+        if self._canonical_mesh is None:
+            raise RuntimeError("set_mesh_pose requires a sampled mesh (sample_points=True).")
+
+        self.mesh_position    = list(mesh_position)
+        self.mesh_orientation = list(mesh_orientation)
+
+        R = _quat_wxyz_to_R(_rpy_to_quat_wxyz(mesh_orientation))
+        t = np.asarray(mesh_position, dtype=float)
+
+        # World-frame mesh (fresh copy of the canonical mesh)
+        self.mesh = o3d.geometry.TriangleMesh(self._canonical_mesh)
+        self.mesh.rotate(R, center=(0, 0, 0))
+        self.mesh.translate(t)
+
+        # World-frame sampled points / normals (rotation+translation; normals rotate only)
+        self.points  = self._canonical_points  @ R.T + t
+        self.normals = self._canonical_normals @ R.T
+
+        # Pose-dependent: reachability pre-filter and the collision model
+        self.reachable_mask = self._filter_unreachable_by_distance(self.max_reach)
+        if getattr(self, "convex_paths", None):
+            self.full_model      = _build_combined_model(
+                self.urdf_path, self.base_position, self.convex_paths,
+                self.mesh_position, self.mesh_orientation)
+            self.part_geom_start = self.mj_model.ngeom
+
+        # Pose changed -> previous analysis is no longer valid
+        self.signatures       = []
+        self.manipulabilities = []
+        self.solved_configs   = []
+        self.cell_ids         = []
 
     # ── Seed generation ───────────────────────────────────────────────────────
 
