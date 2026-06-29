@@ -1,19 +1,24 @@
 """View: the Qt window, control panel, and embedded PyVista viewport.
 
-The view is deliberately passive: it builds widgets, emits high-level signals when
-the user interacts (``loadRequested``, ``poseEdited``, ``runRequested``), and
-exposes methods the controller calls to update what is shown.  All domain logic
-(FK, picking, analysis) lives in the controller/model.
+Passive: it builds widgets, emits high-level signals on user interaction
+(``loadRequested``, ``poseEdited``, ``methodChanged``, ``runRequested``), and
+exposes methods the controller calls to update what is shown.  Parameter controls
+for the selected segmentation method are built dynamically from specs the
+controller supplies.
 """
 
 import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QGroupBox,
-    QPushButton, QLabel, QSlider, QDoubleSpinBox, QSpinBox, QCheckBox,
+    QPushButton, QLabel, QSlider, QDoubleSpinBox, QSpinBox, QComboBox,
     QFileDialog, QFrame,
 )
 from pyvistaqt import QtInteractor
+
+from gui import segmentation_methods as sm
+
+NONE_LABEL = "— none —"
 
 
 class PoseControl(QWidget):
@@ -73,6 +78,56 @@ class PoseControl(QWidget):
         self.slider.blockSignals(False)
 
 
+class StageWidget(QGroupBox):
+    """One level of the segmentation hierarchy: a method picker + its parameters.
+
+    Stages after the first allow a "none" choice so the hierarchy can stop early.
+    Parameter widgets rebuild themselves from ``segmentation_methods.METHODS`` when
+    the method changes.
+    """
+
+    def __init__(self, title, allow_none):
+        super().__init__(title)
+        self.combo = QComboBox()
+        names = list(sm.METHODS.keys())
+        self.combo.addItems(([NONE_LABEL] if allow_none else []) + names)
+
+        self.param_form = QFormLayout()
+        lay = QVBoxLayout(self)
+        lay.addWidget(self.combo)
+        lay.addLayout(self.param_form)
+
+        self._param_widgets = {}
+        self.combo.currentTextChanged.connect(self._rebuild)
+        self._rebuild(self.combo.currentText())
+
+    def _rebuild(self, name):
+        while self.param_form.rowCount():
+            self.param_form.removeRow(0)
+        self._param_widgets = {}
+        for p in sm.METHODS.get(name, {}).get("params", []):
+            if p.kind == "int":
+                w = QSpinBox()
+                w.setRange(int(p.minimum), int(p.maximum))
+                w.setSingleStep(int(p.step))
+                w.setValue(int(p.default))
+            else:
+                w = QDoubleSpinBox()
+                w.setRange(p.minimum, p.maximum)
+                w.setSingleStep(p.step)
+                w.setDecimals(p.decimals)
+                w.setValue(p.default)
+            self._param_widgets[p.name] = w
+            self.param_form.addRow(p.label, w)
+
+    def method(self):
+        text = self.combo.currentText()
+        return None if text == NONE_LABEL else text
+
+    def params(self):
+        return {name: w.value() for name, w in self._param_widgets.items()}
+
+
 class MainWindow(QMainWindow):
 
     loadRequested = Signal()
@@ -81,17 +136,16 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Edge-Aware CPP — Segmentation")
+        self.setWindowTitle("Edge-Aware CPP — Mesh Segmentation")
         self.resize(1500, 950)
 
         central = QWidget()
         self.setCentralWidget(central)
         root = QHBoxLayout(central)
 
-        # ── Control panel ──────────────────────────────────────────────────────
         panel = QVBoxLayout()
         panel_w = QWidget()
-        panel_w.setFixedWidth(330)
+        panel_w.setFixedWidth(340)
         panel_w.setLayout(panel)
         root.addWidget(panel_w)
 
@@ -102,23 +156,16 @@ class MainWindow(QMainWindow):
         self.mesh_label = QLabel("(no mesh loaded)")
         self.mesh_label.setWordWrap(True)
         self.mesh_label.setStyleSheet("color: #888;")
-        npr = QFormLayout()
-        self.num_points = QSpinBox()
-        self.num_points.setRange(100, 20000)
-        self.num_points.setSingleStep(500)
-        self.num_points.setValue(2000)
-        npr.addRow("Sample points", self.num_points)
         mg.addWidget(self.load_btn)
         mg.addWidget(self.mesh_label)
-        mg.addLayout(npr)
         panel.addWidget(mesh_group)
 
-        # Pose group
-        pose_group = QGroupBox("Mesh pose")
+        # Pose group (display only)
+        pose_group = QGroupBox("Mesh pose (display)")
         pg = QVBoxLayout(pose_group)
-        self.ctl_x = PoseControl("X", -1.0, 1.0, 0.005, 0.4)
+        self.ctl_x = PoseControl("X", -1.0, 1.0, 0.005, 0.0)
         self.ctl_y = PoseControl("Y", -1.0, 1.0, 0.005, 0.0)
-        self.ctl_z = PoseControl("Z", -0.5, 1.5, 0.005, 0.3)
+        self.ctl_z = PoseControl("Z", -1.0, 1.0, 0.005, 0.0)
         self.ctl_r = PoseControl("R", -np.pi, np.pi, 0.01, 0.0)
         self.ctl_p = PoseControl("P", -np.pi, np.pi, 0.01, 0.0)
         self.ctl_w = PoseControl("Yaw", -np.pi, np.pi, 0.01, 0.0)
@@ -127,20 +174,18 @@ class MainWindow(QMainWindow):
             c.valueChanged.connect(self._emit_pose)
         panel.addWidget(pose_group)
 
-        # Segmentation group
-        seg_group = QGroupBox("Segmentation")
-        sg = QFormLayout(seg_group)
-        self.wrist_only = QCheckBox("Wrist-only (2 seeds, fast)")
-        self.seg_radius = QDoubleSpinBox()
-        self.seg_radius.setRange(0.005, 0.5)
-        self.seg_radius.setSingleStep(0.005)
-        self.seg_radius.setDecimals(3)
-        self.seg_radius.setValue(0.05)
+        # Segmentation group — hierarchical stages
+        seg_group = QGroupBox("Segmentation (hierarchical)")
+        sg = QVBoxLayout(seg_group)
+        self.stage1 = StageWidget("Stage 1", allow_none=False)
+        self.stage2 = StageWidget("Stage 2 (refine stage 1)", allow_none=True)
+        self.stage3 = StageWidget("Stage 3 (refine stage 2)", allow_none=True)
+        self.stages_widgets = [self.stage1, self.stage2, self.stage3]
+        for sw in self.stages_widgets:
+            sg.addWidget(sw)
         self.run_btn = QPushButton("Run segmentation")
         self.run_btn.setEnabled(False)
-        sg.addRow(self.wrist_only)
-        sg.addRow("Cell radius", self.seg_radius)
-        sg.addRow(self.run_btn)
+        sg.addWidget(self.run_btn)
         panel.addWidget(seg_group)
 
         # Status
@@ -155,23 +200,33 @@ class MainWindow(QMainWindow):
         self.info.setWordWrap(True)
         self.info.setStyleSheet("font-family: monospace; font-size: 11px;")
         self.info.setFrameShape(QFrame.StyledPanel)
-        self.info.setMinimumHeight(120)
+        self.info.setMinimumHeight(80)
         self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         panel.addWidget(self.info)
         panel.addStretch(1)
 
-        # ── 3D viewport ─────────────────────────────────────────────────────────
+        # 3D viewport
         self.plotter = QtInteractor(central)
         self.plotter.set_background("dimgray")
         root.addWidget(self.plotter.interactor, 1)
 
-        # Actor handles (filled by the controller)
         self.mesh_actor = None
-        self.link_actors = []
 
         # Signals out
         self.load_btn.clicked.connect(self.loadRequested.emit)
         self.run_btn.clicked.connect(self.runRequested.emit)
+
+    # ── Segmentation stages ─────────────────────────────────────────────────────
+
+    def stages(self):
+        """Selected stages as a list of ``(method_name, params)`` in order,
+        skipping any stage left on "none"."""
+        out = []
+        for sw in self.stages_widgets:
+            m = sw.method()
+            if m:
+                out.append((m, sw.params()))
+        return out
 
     # ── Pose helpers ───────────────────────────────────────────────────────────
 
@@ -200,9 +255,10 @@ class MainWindow(QMainWindow):
     def set_busy(self, busy):
         self.load_btn.setEnabled(not busy)
         self.run_btn.setEnabled(not busy and self.run_btn_enabled)
+        for sw in self.stages_widgets:
+            sw.setEnabled(not busy)
         for c in (self.ctl_x, self.ctl_y, self.ctl_z,
                   self.ctl_r, self.ctl_p, self.ctl_w):
             c.setEnabled(not busy)
 
-    # The controller sets this once a mesh is loaded.
     run_btn_enabled = False
